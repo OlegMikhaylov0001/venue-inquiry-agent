@@ -29,6 +29,13 @@ describe("toGeminiRequest", () => {
     expect(body.contents).toEqual([{ role: "user", parts: [{ text: "Is the library free?" }] }]);
   });
 
+  it("asks for thought summaries only when requested", () => {
+    const plain = toGeminiRequest(request([{ role: "user", content: "hi" }]));
+    expect(plain.generationConfig).toEqual({ maxOutputTokens: 500 });
+    const withThoughts = toGeminiRequest(request([{ role: "user", content: "hi" }]), { includeThoughts: true });
+    expect(withThoughts.generationConfig).toEqual({ maxOutputTokens: 500, thinkingConfig: { includeThoughts: true, thinkingBudget: 1024 } });
+  });
+
   it("omits tools when there are none", () => {
     const body = toGeminiRequest({ ...request([{ role: "user", content: "hi" }]), tools: [] });
     expect(body.tools).toBeUndefined();
@@ -143,11 +150,18 @@ describe("fromGeminiResponse", () => {
     expect(body.contents[0]?.parts[0]).toMatchObject({ functionCall: { name: "get_price" }, thoughtSignature: "sig" });
   });
 
-  it("drops thought parts from the visible text", () => {
+  it("keeps thought summaries as thinking blocks, separate from the visible text", () => {
     const reply = fromGeminiResponse({
       candidates: [{ content: { role: "model", parts: [{ text: "hmm", thought: true }, { text: "Answer" }] }, finishReason: "STOP" }],
     });
-    expect(reply.content).toMatchObject([{ type: "text", text: "Answer" }]);
+    expect(reply.content).toMatchObject([{ type: "thinking", thinking: "hmm" }, { type: "text", text: "Answer" }]);
+  });
+
+  it("does not send thinking blocks back to Gemini", () => {
+    const body = toGeminiRequest(
+      request([{ role: "assistant", content: [{ type: "thinking", thinking: "hmm", signature: "" }, { type: "text", text: "Answer" }] }]),
+    );
+    expect(body.contents[0]?.parts).toEqual([{ text: "Answer" }]);
   });
 
   it("maps finish reasons", () => {
@@ -188,12 +202,63 @@ describe("createGeminiClient", () => {
   it("reports API errors with status and message, without the key", async () => {
     const client = createGeminiClient({
       apiKey: "secret-key",
+      maxRetries: 0,
       fetchImpl: () =>
         Promise.resolve(new Response(JSON.stringify({ error: { code: 429, message: "Quota exceeded" } }), { status: 429 })),
     });
     const failure = client.createMessage(request([{ role: "user", content: "hi" }]));
     await expect(failure).rejects.toThrow(/429.*Quota exceeded/);
     await expect(failure).rejects.not.toThrow(/secret-key/);
+  });
+
+  it("retries transient 503 and 429 with backoff, then succeeds", async () => {
+    const statuses = [503, 429, 200];
+    const waits: number[] = [];
+    const client = createGeminiClient({
+      apiKey: "k",
+      sleep: (ms) => {
+        waits.push(ms);
+        return Promise.resolve();
+      },
+      fetchImpl: () => {
+        const status = statuses.shift() ?? 200;
+        const body = status === 200 ? ok : { error: { message: "busy" } };
+        return Promise.resolve(new Response(JSON.stringify(body), { status }));
+      },
+    });
+    const reply = await client.createMessage(request([{ role: "user", content: "hi" }]));
+    expect(reply.stopReason).toBe("end_turn");
+    expect(waits).toHaveLength(2);
+    expect(waits[1]).toBeGreaterThan(waits[0] ?? 0);
+  });
+
+  it("gives up after the retry budget and reports the last error", async () => {
+    let calls = 0;
+    const client = createGeminiClient({
+      apiKey: "k",
+      maxRetries: 2,
+      sleep: () => Promise.resolve(),
+      fetchImpl: () => {
+        calls++;
+        return Promise.resolve(new Response(JSON.stringify({ error: { message: "busy" } }), { status: 503 }));
+      },
+    });
+    await expect(client.createMessage(request([{ role: "user", content: "hi" }]))).rejects.toThrow(/503.*busy/);
+    expect(calls).toBe(3);
+  });
+
+  it("does not retry client errors such as 400", async () => {
+    let calls = 0;
+    const client = createGeminiClient({
+      apiKey: "k",
+      sleep: () => Promise.resolve(),
+      fetchImpl: () => {
+        calls++;
+        return Promise.resolve(new Response(JSON.stringify({ error: { message: "bad schema" } }), { status: 400 }));
+      },
+    });
+    await expect(client.createMessage(request([{ role: "user", content: "hi" }]))).rejects.toThrow(/400/);
+    expect(calls).toBe(1);
   });
 
   it("refuses to build without a key", () => {
@@ -204,6 +269,6 @@ describe("createGeminiClient", () => {
 describe("resolveGeminiModel", () => {
   it("uses GEMINI_MODEL, ignoring blanks", () => {
     expect(resolveGeminiModel({ GEMINI_MODEL: "gemini-x" })).toBe("gemini-x");
-    expect(resolveGeminiModel({ GEMINI_MODEL: " " })).toBe("gemini-2.5-flash");
+    expect(resolveGeminiModel({ GEMINI_MODEL: " " })).toBe("gemini-3.5-flash-lite");
   });
 });

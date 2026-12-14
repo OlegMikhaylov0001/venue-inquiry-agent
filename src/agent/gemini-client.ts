@@ -4,7 +4,7 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import type { ModelClient, ModelReply, ModelRequest, Usage } from "./types.js";
 
-const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 const BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 
 export function resolveGeminiModel(env: Record<string, string | undefined>): string {
@@ -29,7 +29,7 @@ export interface GeminiRequestBody {
   systemInstruction: { parts: { text: string }[] };
   contents: GeminiContent[];
   tools?: { functionDeclarations: { name: string; description: string | undefined; parametersJsonSchema: unknown }[] }[];
-  generationConfig: { maxOutputTokens: number };
+  generationConfig: { maxOutputTokens: number; thinkingConfig?: { includeThoughts: boolean; thinkingBudget: number } };
 }
 
 export interface GeminiResponse {
@@ -83,7 +83,12 @@ function toParts(message: Anthropic.MessageParam, names: Map<string, string>): G
   return parts;
 }
 
-export function toGeminiRequest(request: ModelRequest): GeminiRequestBody {
+export interface GeminiRequestOptions {
+  /** Ask for thought summaries, returned as thinking blocks (for eval debugging). */
+  includeThoughts?: boolean;
+}
+
+export function toGeminiRequest(request: ModelRequest, options: GeminiRequestOptions = {}): GeminiRequestBody {
   const names = toolNamesById(request.messages);
   const body: GeminiRequestBody = {
     systemInstruction: { parts: [{ text: request.system }] },
@@ -91,7 +96,10 @@ export function toGeminiRequest(request: ModelRequest): GeminiRequestBody {
       role: message.role === "assistant" ? "model" : "user",
       parts: toParts(message, names),
     })),
-    generationConfig: { maxOutputTokens: request.maxTokens },
+    generationConfig: {
+      maxOutputTokens: request.maxTokens,
+      ...(options.includeThoughts ? { thinkingConfig: { includeThoughts: true, thinkingBudget: THOUGHT_BUDGET } } : {}),
+    },
   };
   if (request.tools.length > 0) {
     body.tools = [
@@ -139,7 +147,8 @@ function toBlock(part: GeminiPart): Anthropic.ContentBlock | null {
       ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {}),
     };
   }
-  if (part.text && !part.thought) return { type: "text", text: part.text, citations: null };
+  if (part.text && part.thought) return { type: "thinking", thinking: part.text, signature: "" };
+  if (part.text) return { type: "text", text: part.text, citations: null };
   return null;
 }
 
@@ -159,26 +168,43 @@ function errorMessage(body: unknown): string {
   return typeof message === "string" ? message : "no error message";
 }
 
-export interface GeminiClientOptions {
+export interface GeminiClientOptions extends GeminiRequestOptions {
   apiKey: string;
   fetchImpl?: typeof fetch;
+  /** Extra attempts after a transient failure (429, 500, 503). Default 4. */
+  maxRetries?: number;
+  /** Injectable for tests. */
+  sleep?: (ms: number) => Promise<void>;
 }
+
+/** Without an explicit budget Gemini skips thinking on simple prompts, so there is nothing to show. */
+const THOUGHT_BUDGET = 1024;
+const RETRYABLE = new Set([429, 500, 503]);
+const BASE_DELAY_MS = 2000;
 
 export function createGeminiClient(options: GeminiClientOptions): ModelClient {
   const apiKey = options.apiKey.trim();
   if (!apiKey) throw new Error("GEMINI_API_KEY is empty. Put your Google AI Studio key in .env.");
   const doFetch = options.fetchImpl ?? fetch;
+  const maxRetries = options.maxRetries ?? 4;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
   return {
     async createMessage(request) {
-      const response = await doFetch(`${BASE_URL}/models/${request.model}:generateContent`, {
+      const init = {
         method: "POST",
         headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
-        body: JSON.stringify(toGeminiRequest(request)),
-      });
-      const body: unknown = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(`Gemini API ${String(response.status)}: ${errorMessage(body)}`);
-      return fromGeminiResponse(body as GeminiResponse);
+        body: JSON.stringify(toGeminiRequest(request, { includeThoughts: options.includeThoughts === true })),
+      };
+      for (let attempt = 0; ; attempt++) {
+        const response = await doFetch(`${BASE_URL}/models/${request.model}:generateContent`, init);
+        const body: unknown = await response.json().catch(() => null);
+        if (response.ok) return fromGeminiResponse(body as GeminiResponse);
+        if (!RETRYABLE.has(response.status) || attempt >= maxRetries) {
+          throw new Error(`Gemini API ${String(response.status)}: ${errorMessage(body)}`);
+        }
+        await sleep(BASE_DELAY_MS * 2 ** attempt);
+      }
     },
   };
 }
