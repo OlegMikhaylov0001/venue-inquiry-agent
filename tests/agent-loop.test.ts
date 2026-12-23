@@ -76,7 +76,7 @@ describe("runAgent — tool use", () => {
       { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: '{"total_pence":120000}' }] },
     ]);
     expect(result.toolCalls).toEqual([
-      { step: 1, toolUseId: "t1", name: "get_price", input: { room_id: "library" }, isError: false, result: '{"total_pence":120000}' },
+      { step: 1, toolUseId: "t1", name: "get_price", input: { room_id: "library" }, isError: false, result: '{"total_pence":120000}', durationMs: expect.any(Number) as number },
     ]);
   });
 

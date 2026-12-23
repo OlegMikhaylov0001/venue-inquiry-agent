@@ -12,6 +12,7 @@
     "test:watch": "vitest",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
+    "eval": "node --env-file=.env --import tsx scripts/eval.ts",
     "try:inquiries": "node --env-file=.env --import tsx scripts/try-inquiries.ts",
     "smoke:gemini": "node --env-file=.env --import tsx scripts/smoke-gemini.ts",
     "check": "npm run typecheck && npm run lint && npm test",

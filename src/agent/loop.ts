@@ -23,6 +23,14 @@ export interface AgentRun {
   /** Upper bound on model calls for one inquiry. */
   maxSteps: number;
   maxTokens?: number;
+  observer?: RunObserver;
+}
+
+/** Told about the run as it happens. If it throws, the run fails. */
+export interface RunObserver {
+  /** After every model reply, with the usage so far. */
+  onReply(step: number, usage: Usage): Promise<void>;
+  onToolCall(record: ToolCallRecord): Promise<void>;
 }
 
 export interface ToolCallRecord {
@@ -35,6 +43,7 @@ export interface ToolCallRecord {
   result: string;
   /** Class name of an unexpected error (its message is never recorded: it may quote data). */
   errorName?: string;
+  durationMs: number;
 }
 
 export interface AgentResult {
@@ -87,7 +96,7 @@ function finalOutcome(reply: ModelReply, toolUseCount: number): Outcome | null {
 
 interface Executed {
   block: Anthropic.ToolResultBlockParam;
-  record: ToolCallRecord;
+  record: Omit<ToolCallRecord, "durationMs">;
 }
 
 function failed(use: Anthropic.ToolUseBlock, step: number, message: string, errorName?: string): Executed {
@@ -122,6 +131,19 @@ async function executeTool(tools: Map<string, AgentTool>, use: Anthropic.ToolUse
   }
 }
 
+async function executeAndReport(
+  run: AgentRun,
+  tools: Map<string, AgentTool>,
+  use: Anthropic.ToolUseBlock,
+  step: number,
+) {
+  const startedAt = performance.now();
+  const executed = await executeTool(tools, use, step);
+  const record = { ...executed.record, durationMs: Math.round(performance.now() - startedAt) };
+  await run.observer?.onToolCall(record);
+  return { block: executed.block, record };
+}
+
 export async function runAgent(run: AgentRun): Promise<AgentResult> {
   if (run.maxSteps < 1) throw new RangeError("maxSteps must be at least 1");
   const toolsByName = new Map(run.tools.map((tool) => [tool.name, tool]));
@@ -140,6 +162,7 @@ export async function runAgent(run: AgentRun): Promise<AgentResult> {
     });
     usage = addUsage(usage, reply.usage);
     messages.push({ role: "assistant", content: reply.content });
+    await run.observer?.onReply(step, usage);
 
     const uses = toolUsesOf(reply);
     let outcome = finalOutcome(reply, uses.length);
@@ -150,7 +173,7 @@ export async function runAgent(run: AgentRun): Promise<AgentResult> {
       return { outcome, text, steps: step, toolCalls, usage, messages };
     }
 
-    const executed = await Promise.all(uses.map((use) => executeTool(toolsByName, use, step)));
+    const executed = await Promise.all(uses.map((use) => executeAndReport(run, toolsByName, use, step)));
     toolCalls.push(...executed.map((e) => e.record));
     messages.push({ role: "user", content: executed.map((e) => e.block) });
   }

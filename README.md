@@ -1,33 +1,54 @@
 # venue-inquiry-agent
 
-An AI agent that handles inbound event inquiries for a venue: a client writes
-"80 guests on 14 March, dinner and drinks — how much?", and the agent looks up
-the contact in HubSpot, checks room availability, prices the event, and drafts a
-lead and a reply. **Nothing is written to the CRM or sent to the client until a
-venue manager approves it in Telegram.**
+An AI agent for inbound event inquiries at a venue. A client writes "80 guests on
+14 March, dinner and drinks — how much?"; the agent checks room availability,
+prices the event and drafts a reply. The goal is that **nothing is written to the
+CRM or sent to the client until a venue manager approves it.**
 
-Built with TypeScript and the official Anthropic SDK. The tool-use loop is
-written by hand — no agent framework — so that the human-approval step, the
-audit log, retries and cost accounting are explicit and testable.
+TypeScript, PostgreSQL (Drizzle). The tool-use loop is written by hand, without an
+agent framework, so that the audit log, error handling, cost accounting and the
+future approval step are explicit and testable.
 
-> Status: work in progress. Done: project skeleton, venue data, and the tool-use
-> loop (step limit, tool errors returned to the model, stop-reason handling,
-> parallel tool calls) tested against a scripted fake model. Next: the Anthropic
-> SDK adapter and the venue tools.
+**Work in progress.** The sections below separate what works today from what is
+planned.
 
-## Design (planned)
+## What works today
 
-- **Read tools for the model:** `find_contact`, `check_availability`, `get_price`.
-- **Draft tools for the model:** `create_lead`, `draft_reply` — they only write
-  drafts to this app's own database.
-- **Writes happen in plain code, after approval:** upsert the HubSpot contact,
-  create the deal, send the reply. The agent that reads untrusted client text has
-  no tool that can change the CRM — prompt injection cannot reach a write.
-- **Reliability:** step limit, retries on transient tool errors, idempotency per
-  inbound message, one audit row per tool call, cost per inquiry.
-- **Evals:** 30–50 inquiries with expected tool calls (including prompt-injection
-  and tool-failure cases), run in CI.
-- **MCP:** the same tools exposed as an MCP server.
+- **Tool-use loop** — step limit, tool errors returned to the model, stop-reason
+  handling, parallel tool calls. Tested against a scripted fake model.
+- **Venue tools** on PostgreSQL: `check_availability` and `get_price`.
+  `find_contact` is a placeholder that says the CRM is not connected.
+- **Audit** — one row per inquiry (model, outcome, tokens, estimated cost) and one
+  row per tool call (step, arguments, result or error, duration).
+- **Evals** — 15 inquiries, including prompt injection, run 3 times each with
+  deterministic checks. On Gemini 3.5 Flash Lite: 42/45 runs passed before a
+  prompt fix, 44/45 after it (16 December 2026). Run by hand, not yet in CI.
+
+The model behind the loop is currently **Gemini** (free tier, synthetic data
+only). Messages and tools use the Anthropic SDK types; the Anthropic API adapter
+is not written yet.
+
+## Not done yet
+
+- Anthropic API adapter
+- HubSpot: contact lookup, draft lead and reply, idempotency per inbound message
+- Telegram: inquiry intake and manager approval
+- Evals in CI, more cases, model comparison
+- MCP server exposing the same tools
+- Deployment and demo
+
+## Safety design
+
+The agent reads untrusted client text, so the model gets only read and draft
+tools. Writes to the CRM and messages to the client will happen in plain code,
+after a manager approves them, so a prompt injection has no tool that reaches a
+write.
+
+## Audit and personal data
+
+Emails and phone numbers are masked before they are stored. **Names are not
+masked**, and phone numbers written without a leading `+` or `0` are not
+recognised. If an audit row cannot be written, the run fails.
 
 ## Run locally
 
@@ -43,12 +64,19 @@ npm run seed          # demo venue: 3 rooms, prices, 60 days of bookings
 npm run check         # typecheck + lint + tests
 ```
 
+With a `GEMINI_API_KEY` from Google AI Studio in `.env`:
+
+```bash
+npm run try:inquiries   # five sample inquiries
+npm run eval            # the eval set; re-seeds the test database
+```
+
 Tests refuse to run against a database whose name does not end with `_test`.
 
 ## Venue data
 
-Fictional venue with three rooms (Great Hall, The Library, Garden Room),
-weekday/weekend prices with a food & beverage minimum spend and a deposit
+A fictional venue with three rooms (Great Hall, The Library, Garden Room),
+weekday and weekend prices with a food and beverage minimum spend and a deposit
 percentage, and a deterministic booking pattern — including one date when every
 room is taken — so tests and evals are reproducible. Money is stored as integer
 pence.
